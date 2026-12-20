@@ -154,3 +154,21 @@ def test_cli_writes_owner_only_capability_receipt(tmp_path: Path) -> None:
     )
     assert output.stat().st_mode & 0o777 == 0o600
     assert json.loads(output.read_text())["verdict"] == "admitted"
+
+
+def test_mode_failure_closes_descriptor_before_cleanup(tmp_path, monkeypatch):
+    import os
+
+    seen = []
+
+    def fail(fd, mode):
+        assert mode == 0o600
+        seen.append(fd)
+        raise PermissionError("fixture mode failure")
+
+    monkeypatch.setattr(os, "fchmod", fail, raising=False)
+    with pytest.raises(PermissionError, match="fixture mode failure"):
+        preflight._atomic_write(tmp_path / "output.json", {})
+    assert not list(tmp_path.iterdir())
+    with pytest.raises(OSError):
+        os.fstat(seen[0])

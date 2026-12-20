@@ -81,18 +81,12 @@ def _sha256_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _file_sha256(path: pathlib.Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _load(path: pathlib.Path) -> dict[str, Any]:
+def _load(path: pathlib.Path) -> tuple[dict[str, Any], str]:
+    # Hash the exact input we validate, even if the producer replaces its file.
     try:
-        return _object(json.loads(path.read_text(encoding="utf-8")), str(path))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = path.read_bytes()
+        return _object(json.loads(raw.decode("utf-8")), str(path)), _sha256_bytes(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AcceptanceError(f"cannot read {path}: {exc}") from exc
 
 
@@ -160,6 +154,14 @@ def _validate_benchmark(benchmark: dict[str, Any], arm: str) -> dict[str, float]
             raise AcceptanceError(
                 f"{arm}.benchmark.{series_name} must cover every repetition"
             )
+    for i in range(completed):
+        ttft = _number(benchmark["ttfts"][i], f"{arm}.benchmark.ttfts[{i}]")
+        latency = _number(benchmark["latencies"][i], f"{arm}.benchmark.latencies[{i}]")
+        _integer(
+            benchmark["output_lens"][i], f"{arm}.benchmark.output_lens[{i}]", minimum=1
+        )
+        if ttft > latency:
+            raise AcceptanceError(f"{arm} TTFT exceeds latency at repetition {i}")
     metrics = {
         name: _number(benchmark.get(name), f"{arm}.benchmark.{name}")
         for name in (
@@ -172,6 +174,9 @@ def _validate_benchmark(benchmark: dict[str, Any], arm: str) -> dict[str, float]
     }
     if any(value <= 0 for value in metrics.values()):
         raise AcceptanceError(f"{arm} latency and throughput metrics must be positive")
+    for name in ("ttft_ms", "tpot_ms"):
+        if metrics[f"p95_{name}"] < metrics[f"p50_{name}"]:
+            raise AcceptanceError(f"{arm} p95 below median for {name}")
     return metrics
 
 
@@ -278,8 +283,13 @@ def validate_arm(payload: dict[str, Any], expected_arm: str) -> dict[str, Any]:
     )
     benchmark = payload["benchmark"]
     if expected_arm == "baseline":
-        if benchmark.get("spec_decode_draft_tokens", 0) != 0:
-            raise AcceptanceError("baseline arm unexpectedly drafted tokens")
+        for field in ("spec_decode_draft_tokens", "spec_decode_accepted_tokens"):
+            if _integer(benchmark.get(field, 0), f"baseline.benchmark.{field}") != 0:
+                raise AcceptanceError(f"baseline arm unexpectedly reported {field}")
+        if _number(
+            benchmark.get("spec_decode_acceptance_rate", 0), "baseline acceptance"
+        ):
+            raise AcceptanceError("baseline arm unexpectedly reported acceptance")
     else:
         draft = _integer(
             benchmark.get("spec_decode_draft_tokens"),
@@ -297,6 +307,9 @@ def validate_arm(payload: dict[str, Any], expected_arm: str) -> dict[str, Any]:
         )
         if accepted > draft or not 0 < acceptance <= 100:
             raise AcceptanceError("DSpark acceptance counters are inconsistent")
+        # Allow percentages reported to two decimal places.
+        if not math.isclose(acceptance, 100 * (accepted / draft), abs_tol=0.005):
+            raise AcceptanceError("DSpark acceptance rate disagrees with counters")
         metrics["spec_decode_acceptance_rate"] = acceptance
     metrics["peak_hbm_mib"] = peak_hbm
     metrics["cleanup_window_seconds"] = cleanup
@@ -306,8 +319,8 @@ def validate_arm(payload: dict[str, Any], expected_arm: str) -> dict[str, Any]:
 def build_pair(
     baseline_path: pathlib.Path, dspark_path: pathlib.Path
 ) -> dict[str, Any]:
-    baseline = _load(baseline_path)
-    dspark = _load(dspark_path)
+    baseline, baseline_sha = _load(baseline_path)
+    dspark, dspark_sha = _load(dspark_path)
     baseline_metrics = validate_arm(baseline, "baseline")
     dspark_metrics = validate_arm(dspark, "dspark")
     if baseline["stack"] != dspark["stack"]:
@@ -325,11 +338,11 @@ def build_pair(
         "workload": baseline["workload"],
         "arms": {
             "baseline": {
-                "sha256": _file_sha256(baseline_path),
+                "sha256": baseline_sha,
                 "metrics": baseline_metrics,
             },
             "dspark": {
-                "sha256": _file_sha256(dspark_path),
+                "sha256": dspark_sha,
                 "metrics": dspark_metrics,
             },
         },
@@ -351,8 +364,8 @@ def _atomic_write(path: pathlib.Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        os.fchmod(descriptor, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
             json.dump(payload, handle, indent=2, sort_keys=True)
             handle.write("\n")
             handle.flush()
