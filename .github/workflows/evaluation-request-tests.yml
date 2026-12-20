@@ -1,0 +1,32 @@
+name: Evaluation request tests
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/evaluation-request.yml
+      - .github/workflows/evaluation-request-tests.yml
+      - scripts/ci/submit_evaluation_request.py
+      - scripts/evaluation_machine/**
+      - tests/test_evaluation_request_workflow.py
+      - tests/test_evaluation_machine.py
+      - tests/test_no_self_hosted_ci.py
+
+permissions:
+  contents: read
+
+jobs:
+  queue-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pytest PyYAML
+      - name: Exercise request submission and queue admission locally
+        run: >-
+          python -m pytest -q tests/test_evaluation_request_workflow.py
+          tests/test_evaluation_machine.py tests/test_no_self_hosted_ci.py

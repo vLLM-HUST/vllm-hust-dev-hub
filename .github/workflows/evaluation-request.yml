@@ -75,23 +75,45 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # A reusable workflow otherwise checks out the caller, which need not
+      # contain the queue client. Keep the client and workflow at the same SHA.
       - uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci
+            scripts/evaluation_machine
       - name: Submit immutable request to the 112 evaluation machine
         env:
           EVALUATION_API_URL: ${{ secrets.evaluation_api_url }}
           EVALUATION_API_TOKEN: ${{ secrets.evaluation_api_token }}
           EVALUATION_HMAC_SECRET: ${{ secrets.evaluation_hmac_secret }}
+          REQ_REPOSITORY: ${{ inputs.repository }}
+          REQ_CORE_REVISION: ${{ inputs.core_revision }}
+          REQ_PLUGIN_REPOSITORY: ${{ inputs.plugin_repository }}
+          REQ_PLUGIN_REVISION: ${{ inputs.plugin_revision }}
+          REQ_TARGET_ID: ${{ inputs.target_id }}
+          REQ_TARGET_REGISTRY_VERSION: ${{ inputs.target_registry_version }}
+          REQ_REPEAT_COUNT: ${{ inputs.repeat_count }}
+          REQ_NPU_COUNT: ${{ inputs.npu_count }}
+          REQ_PRIORITY: ${{ inputs.priority }}
         run: |
-          python3 scripts/ci/submit_evaluation_request.py \
-            --repository '${{ inputs.repository }}' \
-            --core-revision '${{ inputs.core_revision }}' \
-            --plugin-repository '${{ inputs.plugin_repository }}' \
-            --plugin-revision '${{ inputs.plugin_revision }}' \
-            --target-id '${{ inputs.target_id }}' \
-            --target-registry-version '${{ inputs.target_registry_version }}' \
-            --repeat-count '${{ inputs.repeat_count }}' \
-            --npu-count '${{ inputs.npu_count }}' \
-            --priority '${{ inputs.priority }}' \
-            --requested-by '${{ github.actor }}' \
-            --source-url '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}' \
-            --idempotency-key '${{ github.repository }}:${{ github.run_id }}:${{ github.run_attempt }}:${{ inputs.target_id }}'
+          set -eu
+          : "${EVALUATION_API_URL:?Missing evaluation API URL}"
+          : "${EVALUATION_API_TOKEN:?Missing evaluation API token}"
+          : "${EVALUATION_HMAC_SECRET:?Missing evaluation signing key}"
+          python3 -m scripts.ci.submit_evaluation_request \
+            --repository "$REQ_REPOSITORY" \
+            --core-revision "$REQ_CORE_REVISION" \
+            --plugin-repository "$REQ_PLUGIN_REPOSITORY" \
+            --plugin-revision "$REQ_PLUGIN_REVISION" \
+            --target-id "$REQ_TARGET_ID" \
+            --target-registry-version "$REQ_TARGET_REGISTRY_VERSION" \
+            --repeat-count "$REQ_REPEAT_COUNT" \
+            --npu-count "$REQ_NPU_COUNT" \
+            --priority "$REQ_PRIORITY" \
+            --requested-by "$GITHUB_ACTOR" \
+            --source-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --idempotency-key "$GITHUB_REPOSITORY:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$REQ_TARGET_ID"
