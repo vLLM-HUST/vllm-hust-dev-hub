@@ -178,3 +178,76 @@ def test_cli_writes_owner_only_receipt(tmp_path: Path) -> None:
     )
     assert output.stat().st_mode & 0o777 == 0o600
     assert json.loads(output.read_text())["status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("ttfts", float("nan")),
+        ("latencies", -0.1),
+        ("ttfts", 1.1),
+        ("output_lens", False),
+        ("output_lens", 0),
+        ("output_lens", 1.25),
+    ],
+)
+def test_invalid_repetition_cannot_be_sealed(tmp_path, field, value):
+    candidate = arm("dspark")
+    candidate["benchmark"][field][2] = value
+    with pytest.raises(acceptance.AcceptanceError):
+        pair(tmp_path, dspark=candidate)
+
+
+@pytest.mark.parametrize(
+    ("name", "field", "value"),
+    [
+        ("baseline", "spec_decode_accepted_tokens", 1),
+        ("baseline", "spec_decode_draft_tokens", False),
+        ("baseline", "spec_decode_acceptance_rate", 1),
+        ("dspark", "spec_decode_acceptance_rate", 99.0),
+        ("dspark", "p95_tpot_ms", 1.0),
+        ("dspark", "p50_ttft_ms", 200),
+    ],
+)
+def test_contradictory_summary_cannot_be_sealed(tmp_path, name, field, value):
+    payload = arm(name)
+    payload["benchmark"][field] = value
+    with pytest.raises(acceptance.AcceptanceError):
+        pair(tmp_path, **{name: payload})
+
+
+def test_hash_describes_the_validated_bytes(tmp_path, monkeypatch):
+    import hashlib
+
+    baseline = write(tmp_path / "baseline.json", arm("baseline"))
+    candidate = write(tmp_path / "candidate.json", arm("dspark"))
+    expected = hashlib.sha256(baseline.read_bytes()).hexdigest()
+    original = acceptance.validate_arm
+
+    def replace_file(payload, name):
+        metrics = original(payload, name)
+        if name == "dspark":
+            baseline.write_bytes(b"{}")
+        return metrics
+
+    monkeypatch.setattr(acceptance, "validate_arm", replace_file)
+    result = acceptance.build_pair(baseline, candidate)
+    assert result["arms"]["baseline"]["sha256"] == expected
+
+
+def test_mode_failure_closes_descriptor_before_cleanup(tmp_path, monkeypatch):
+    import os
+
+    seen = []
+
+    def fail(fd, mode):
+        assert mode == 0o600
+        seen.append(fd)
+        raise PermissionError("fixture mode failure")
+
+    monkeypatch.setattr(os, "fchmod", fail, raising=False)
+    with pytest.raises(PermissionError, match="fixture mode failure"):
+        acceptance._atomic_write(tmp_path / "output.json", {})
+    assert not list(tmp_path.iterdir())
+    with pytest.raises(OSError):
+        os.fstat(seen[0])
